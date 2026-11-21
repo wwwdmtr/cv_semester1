@@ -37,7 +37,7 @@ def _angle(first, center, last):
     return np.arccos(np.clip(cosine, -1., 1.))
 
 
-def extract_signals(poses):
+def extract_signals(poses, *, torso_scale_frames=None):
     array = np.asarray(poses, dtype=np.float64)
     if array.ndim != 3 or array.shape[1:] != (33, 4) or len(array) < 2:
         raise ValueError("invalid_shape: ожидается (frames>=2, 33, 4)")
@@ -47,7 +47,8 @@ def extract_signals(poses):
     shoulders = (xyz[:, 11] + xyz[:, 12]) / 2
     hips = (xyz[:, 23] + xyz[:, 24]) / 2
     ankles = (xyz[:, 27] + xyz[:, 28]) / 2
-    scale = np.median(np.linalg.norm(shoulders - hips, axis=-1))
+    torso_lengths = np.linalg.norm(shoulders - hips, axis=-1)
+    scale = np.median(torso_lengths if torso_scale_frames is None else torso_lengths[torso_scale_frames])
     if not np.isfinite(scale) or scale <= 1e-10:
         raise ValueError("degenerate_torso: нулевая медианная длина корпуса")
     signals = np.stack([

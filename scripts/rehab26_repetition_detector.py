@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -72,6 +72,8 @@ class DetectedRepetition:
     duration_seconds: float
     peak_knee_flexion_deg: float
     peak_compression: float
+    onset_frame: int | None = None
+    standing_return_frame: int | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +118,19 @@ def _smooth(values: np.ndarray, window: int) -> np.ndarray:
     return np.convolve(padded, kernel, mode="valid")
 
 
+def _standing_windows(knee, distance, frames, starts, config):
+    """Перечислить устойчивые окна с оценкой разброса двух сигналов."""
+    for start in starts:
+        stop = start + frames
+        knee_window, distance_window = knee[start:stop], distance[start:stop]
+        if np.rad2deg(np.median(knee_window)) < config.min_standing_knee_angle_deg:
+            continue
+        knee_range = np.rad2deg(np.ptp(knee_window)) / config.max_calibration_knee_range_deg
+        distance_range = np.ptp(distance_window) / config.max_calibration_distance_range
+        if knee_range <= 1.0 and distance_range <= 1.0:
+            yield start, knee_range + distance_range
+
+
 def find_stable_stance_start_from_signals(
     knee_angle_radians: np.ndarray,
     hip_to_ankle_distance: np.ndarray,
@@ -144,16 +159,8 @@ def find_stable_stance_start_from_signals(
     smoothing_frames = _frames(config.smoothing_seconds, fps)
     knee_smooth = _smooth(knee, smoothing_frames)
     distance_smooth = _smooth(distance, smoothing_frames)
-    for start in range(0, len(knee) - calibration_frames + 1):
-        stop = start + calibration_frames
-        knee_window = knee_smooth[start:stop]
-        distance_window = distance_smooth[start:stop]
-        if float(np.rad2deg(np.median(knee_window))) < config.min_standing_knee_angle_deg:
-            continue
-        if float(np.rad2deg(np.ptp(knee_window))) > config.max_calibration_knee_range_deg:
-            continue
-        if float(np.ptp(distance_window)) > config.max_calibration_distance_range:
-            continue
+    starts = range(len(knee) - calibration_frames + 1)
+    for start, _ in _standing_windows(knee_smooth, distance_smooth, calibration_frames, starts, config):
         return start
     raise ValueError("stable_stance_not_found: не найдена устойчивая стойка с почти прямыми коленями")
 
@@ -323,6 +330,72 @@ def detect_repetitions_from_signals(
     )
 
 
+def _choose_stance_near_first_cycle(knee, distance, coarse):
+    """Найти наиболее тихую стойку перед первым грубым циклом."""
+    frames = coarse.calibration_frames
+    smoothing = coarse.smoothing_frames
+    onset = coarse.repetitions[0].active_start_frame
+    earliest = max(smoothing // 2, onset - 3 * frames)
+    guard = max(coarse.transition_frames, smoothing - 1 - smoothing // 2)
+    latest = onset - frames - guard
+    candidates = _standing_windows(
+        _smooth(knee, smoothing), _smooth(distance, smoothing), frames,
+        range(earliest, latest + 1), coarse.config,
+    )
+    start, _ = min(candidates, key=lambda item: (item[1], -item[0]),
+                   default=(coarse.calibration_start_frame, 0.0))
+    return start
+
+
+def _refine_boundaries(detection, knee, distance, fps):
+    """Уточнить события около грубого цикла, оставив пороги счёта прежними."""
+    config = detection.config
+    smoothing = detection.smoothing_frames
+    flexion = detection.baseline_knee_angle_deg - np.rad2deg(_smooth(knee, smoothing))
+    compression = detection.baseline_hip_to_ankle_distance - _smooth(distance, smoothing)
+    frames = detection.calibration_frames
+    stance_end = detection.calibration_start_frame + frames
+    stance = slice(detection.calibration_start_frame, stance_end)
+    # Компрессия обнаруживает ранний спуск, даже если колени сперва выпрямляются.
+    compression_noise = max(float(np.ptp(compression[stance])), config.end_compression / 4)
+    departed = compression >= compression_noise
+    knee_tolerance = min(config.end_knee_flexion_deg, max(
+        float(np.ptp(flexion[stance])), config.end_knee_flexion_deg / 4,
+    ))
+    distance_tolerance = min(config.end_compression, compression_noise)
+    returned = (np.abs(flexion) <= knee_tolerance) & (np.abs(compression) <= distance_tolerance)
+    confirmation = detection.transition_frames
+    pre_roll = _frames(config.pre_roll_seconds, fps, minimum=0)
+    post_roll = _frames(config.post_roll_seconds, fps, minimum=0)
+
+    reps = detection.repetitions
+    # Соседние повторы делят паузу, поэтому ни поиск, ни запас не захватывают другой повтор.
+    cuts = [stance_end] + [
+        (previous.return_frame + following.active_start_frame + 1) // 2
+        for previous, following in zip(reps, reps[1:])
+    ] + [len(knee)]
+    refined = []
+    for index, rep in enumerate(reps):
+        left, right = cuts[index:index + 2]
+        onset = rep.active_start_frame
+        earliest = max(left, onset - frames)
+        while onset > earliest and departed[onset - 1]:
+            onset -= 1
+        latest = min(right, rep.return_frame + frames)
+        returned_at = next((
+            frame for frame in range(rep.return_frame, latest - confirmation + 1)
+            if returned[frame:frame + confirmation].all()
+        ), rep.return_frame)
+        refined.append(replace(
+            rep,
+            onset_frame=onset,
+            standing_return_frame=returned_at,
+            start_frame=max(left, onset - pre_roll),
+            end_frame=min(right - 1, returned_at + post_roll),
+        ))
+    return replace(detection, repetitions=tuple(refined))
+
+
 def detect_repetitions(
     poses: np.ndarray,
     fps: float,
@@ -334,18 +407,23 @@ def detect_repetitions(
     signals = extract_signals(poses)
     mean_knee_angle = np.mean(signals[:, :2], axis=1)
     hip_to_ankle_distance = signals[:, 6]
-    calibration_start = 0
-    if search_stable_stance:
-        calibration_start = find_stable_stance_start_from_signals(
-            mean_knee_angle,
-            hip_to_ankle_distance,
-            fps,
-            config,
-        )
-    return detect_repetitions_from_signals(
-        mean_knee_angle,
-        hip_to_ankle_distance,
-        fps,
-        config,
-        calibration_start_frame=calibration_start,
+    if not search_stable_stance:
+        return detect_repetitions_from_signals(mean_knee_angle, hip_to_ankle_distance, fps, config)
+
+    first_stance = find_stable_stance_start_from_signals(mean_knee_angle, hip_to_ankle_distance, fps, config)
+    coarse = detect_repetitions_from_signals(
+        mean_knee_angle, hip_to_ankle_distance, fps, config, calibration_start_frame=first_stance,
     )
+    if not coarse.repetitions:
+        return coarse
+
+    stance_start = _choose_stance_near_first_cycle(mean_knee_angle, hip_to_ankle_distance, coarse)
+    stance = slice(stance_start, stance_start + coarse.calibration_frames)
+    distance = extract_signals(poses, torso_scale_frames=stance)[:, 6]
+    # При пограничном окне изменение единицы длины может нарушить допуск стойки.
+    if np.ptp(_smooth(distance, coarse.smoothing_frames)[stance]) > coarse.config.max_calibration_distance_range:
+        distance = hip_to_ankle_distance
+    detection = detect_repetitions_from_signals(
+        mean_knee_angle, distance, fps, config, calibration_start_frame=stance_start,
+    )
+    return _refine_boundaries(detection, mean_knee_angle, distance, fps)

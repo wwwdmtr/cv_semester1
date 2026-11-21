@@ -59,6 +59,11 @@ def poses_from_knee_angles(knee_angle_radians):
     return poses
 
 
+def knee_angles_for_repetition(bottom_deg, *, hold_frames=0):
+    descent = np.linspace(175.0, bottom_deg, 16)
+    return np.concatenate([descent[1:], np.full(hold_frames, bottom_deg), descent[-2::-1]])
+
+
 class RepetitionDetectorTests(unittest.TestCase):
     def test_one_repetition_has_start_bottom_and_end(self):
         knee, distance, bottoms = signals_with_repetitions([70])
@@ -78,6 +83,81 @@ class RepetitionDetectorTests(unittest.TestCase):
         result = detect_repetitions(poses, FPS)
         self.assertEqual(len(result.repetitions), 1)
         self.assertGreater(result.repetitions[0].peak_knee_flexion_deg, 50)
+
+    def test_local_stance_keeps_the_same_boundaries_with_earlier_different_stance(self):
+        common_angles = np.concatenate([
+            np.full(35, 175.0),
+            knee_angles_for_repetition(108.0),
+            np.full(12, 175.0),
+            knee_angles_for_repetition(140.0, hold_frames=10),
+            np.full(35, 175.0),
+        ])
+        prefix_angles = np.concatenate([np.full(150, 157.0), np.linspace(157.0, 175.0, 8)[1:-1]])
+        common = poses_from_knee_angles(np.deg2rad(common_angles))
+        prefix = poses_from_knee_angles(np.deg2rad(prefix_angles))
+        # Добавленные кадры с иной длиной корпуса меняют медиану по всему видео.
+        prefix[:, [11, 12], 1] *= 1.25
+        extended = np.concatenate([prefix, common])
+
+        reference = detect_repetitions(common, FPS, search_stable_stance=True)
+        result = detect_repetitions(extended, FPS, search_stable_stance=True)
+
+        self.assertGreaterEqual(result.calibration_start_frame, len(prefix) - 1)
+        self.assertAlmostEqual(result.baseline_knee_angle_deg, reference.baseline_knee_angle_deg)
+        self.assertAlmostEqual(
+            result.baseline_hip_to_ankle_distance, reference.baseline_hip_to_ankle_distance,
+        )
+        self.assertEqual(len(reference.repetitions), 2)
+        self.assertEqual(len(result.repetitions), 2)
+        self.assertEqual(result.rejected_candidates, ())
+        self.assertLess(result.repetitions[1].peak_knee_flexion_deg, 40)
+        for expected, detected in zip(reference.repetitions, result.repetitions):
+            for field in (
+                "start_frame", "onset_frame", "active_start_frame", "bottom_frame",
+                "return_frame", "standing_return_frame", "end_frame",
+            ):
+                with self.subTest(field=field, bottom_frame=expected.bottom_frame):
+                    self.assertEqual(getattr(detected, field), getattr(expected, field) + len(prefix))
+
+    def test_refined_boundaries_cover_transition_without_overlapping_classifier_clips(self):
+        angles = np.concatenate([
+            np.full(35, 175.0),
+            knee_angles_for_repetition(108.0),
+            np.full(2, 175.0),
+            knee_angles_for_repetition(114.0),
+            np.full(35, 175.0),
+        ])
+        poses = poses_from_knee_angles(np.deg2rad(angles))
+        legacy = detect_repetitions(poses, FPS, search_stable_stance=False)
+        result = detect_repetitions(poses, FPS, search_stable_stance=True)
+
+        self.assertEqual(len(legacy.repetitions), 2)
+        self.assertEqual(len(result.repetitions), 2)
+        for previous, refined in zip(legacy.repetitions, result.repetitions):
+            self.assertIsNone(previous.onset_frame)
+            self.assertIsNone(previous.standing_return_frame)
+            self.assertEqual(refined.active_start_frame, previous.active_start_frame)
+            self.assertEqual(refined.return_frame, previous.return_frame)
+            self.assertLessEqual(refined.start_frame, refined.onset_frame)
+            self.assertLessEqual(refined.onset_frame, refined.active_start_frame)
+            self.assertLessEqual(refined.return_frame, refined.standing_return_frame)
+            self.assertLessEqual(refined.standing_return_frame, refined.end_frame)
+        first, second = result.repetitions
+        self.assertLess(first.onset_frame, first.active_start_frame)
+        self.assertGreater(second.standing_return_frame, second.return_frame)
+        self.assertLess(first.end_frame, second.start_frame)
+
+    def test_local_stance_preserves_rejection_of_short_and_incomplete_movements(self):
+        standing = np.full(32, 175.0)
+        for reason, angles in (
+            ("too_short", np.concatenate([standing, [110.0, 110.0], standing])),
+            ("incomplete_at_video_end", np.concatenate([standing, np.linspace(175.0, 110.0, 16)])),
+        ):
+            with self.subTest(reason=reason):
+                poses = poses_from_knee_angles(np.deg2rad(angles))
+                result = detect_repetitions(poses, FPS, search_stable_stance=True)
+                self.assertEqual(result.repetitions, ())
+                self.assertEqual([candidate["reason"] for candidate in result.rejected_candidates], [reason])
 
     def test_two_repetitions_are_not_merged(self):
         knee, distance, _ = signals_with_repetitions([65, 55])

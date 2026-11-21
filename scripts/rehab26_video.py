@@ -185,6 +185,19 @@ def resolve_manual_bounds(
     return start, end
 
 
+def _pose_detection_mask(
+    poses: np.ndarray, max_gap_frames: int, min_detection_coverage: float
+) -> tuple[np.ndarray, np.ndarray]:
+    array = np.asarray(poses, dtype=np.float64)
+    if array.ndim != 3 or array.shape[1:] != (N_LANDMARKS, POSE_WIDTH) or len(array) < 2:
+        raise ValueError("invalid_pose_shape: ожидается (frames>=2, 33, 4)")
+    if max_gap_frames < 0:
+        raise ValueError("invalid_max_gap: max_gap_frames должен быть >= 0")
+    if not 0 < min_detection_coverage <= 1:
+        raise ValueError("invalid_coverage_threshold: порог должен быть в (0, 1]")
+    return array, np.isfinite(array).all(axis=(1, 2))
+
+
 def interpolate_short_gaps(
     poses: np.ndarray,
     *,
@@ -196,15 +209,7 @@ def interpolate_short_gaps(
     Пропуск первого/последнего кадра и длинный разрыв приводят к техническому
     отказу: границы не расширяются и сложные случаи не удаляются молча.
     """
-    array = np.asarray(poses, dtype=np.float64)
-    if array.ndim != 3 or array.shape[1:] != (N_LANDMARKS, POSE_WIDTH) or len(array) < 2:
-        raise ValueError("invalid_pose_shape: ожидается (frames>=2, 33, 4)")
-    if max_gap_frames < 0:
-        raise ValueError("invalid_max_gap: max_gap_frames должен быть >= 0")
-    if not 0 < min_detection_coverage <= 1:
-        raise ValueError("invalid_coverage_threshold: порог должен быть в (0, 1]")
-
-    detected = np.isfinite(array).all(axis=(1, 2))
+    array, detected = _pose_detection_mask(poses, max_gap_frames, min_detection_coverage)
     coverage = float(detected.mean())
     if coverage < min_detection_coverage:
         raise ValueError(
@@ -242,3 +247,62 @@ def interpolate_short_gaps(
         "max_gap_frames": int(max_gap_frames),
         "min_detection_coverage": float(min_detection_coverage),
     }
+
+
+def prepare_automatic_pose_blocks(
+    poses: np.ndarray,
+    *,
+    max_gap_frames: int = 3,
+    min_detection_coverage: float = 0.9,
+) -> tuple[list[tuple[int, np.ndarray]], dict[str, Any]]:
+    """Отделить длинные разрывы и вернуть пригодные участки с исходными смещениями."""
+    array, detected = _pose_detection_mask(poses, max_gap_frames, min_detection_coverage)
+    coverage = float(detected.mean())
+    report = {
+        "detection_coverage": coverage,
+        "detected_frames": int(detected.sum()),
+        "total_frames": len(array),
+        "interpolated_frames": 0,
+        "interpolated_gaps": [],
+        "max_gap_frames": int(max_gap_frames),
+        "min_detection_coverage": float(min_detection_coverage),
+        "excluded_gaps": [],
+    }
+    spans = []
+    block_start = 0
+    missing_edges = np.flatnonzero(np.diff(detected, prepend=True, append=True))
+    for start, end in missing_edges.reshape(-1, 2).tolist():
+        boundary = start == 0 or end == len(array)
+        if not boundary and end - start <= max_gap_frames:
+            continue
+        if block_start < start:
+            spans.append((block_start, start))
+        report["excluded_gaps"].append({
+            "start_frame": start,
+            "end_frame": end - 1,
+            "length": end - start,
+            "reason": "missing_boundary_pose" if boundary else "pose_gap_too_long",
+        })
+        block_start = end
+    if block_start < len(array):
+        spans.append((block_start, len(array)))
+
+    blocks = []
+    if coverage < min_detection_coverage:
+        return blocks, report
+    for start, end in spans:
+        block = array[start:end]
+        if len(block) >= 2:
+            # Общий порог уже проверен. Обе границы участка содержат позу.
+            block, quality = interpolate_short_gaps(
+                block, max_gap_frames=max_gap_frames, min_detection_coverage=2 / len(block)
+            )
+            report["interpolated_frames"] += quality["interpolated_frames"]
+            for gap in quality["interpolated_gaps"]:
+                report["interpolated_gaps"].append({
+                    "start_relative_frame": start + gap["start_relative_frame"],
+                    "end_relative_frame": start + gap["end_relative_frame"],
+                    "length": gap["length"],
+                })
+        blocks.append((start, block))
+    return blocks, report

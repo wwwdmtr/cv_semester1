@@ -9,18 +9,31 @@ from pathlib import Path
 import numpy as np
 
 from predict_rehab26 import predict
-from rehab26_repetition_detector import RepetitionDetectorConfig, detect_repetitions
+from rehab26_repetition_detector import (
+    RepetitionDetectionResult,
+    RepetitionDetectorConfig,
+    detect_repetitions,
+)
 from rehab26_video import (
     VIDEO_INPUT_CONTRACT,
     extract_world_poses,
     file_sha256,
     interpolate_short_gaps,
+    prepare_automatic_pose_blocks,
     resolve_manual_bounds,
 )
 
 
 DEFAULT_CLASSIFIER = Path("models/rehab26_baseline/squat_geometry.joblib")
 DEFAULT_POSE_MODEL = Path("models/mediapipe/pose_landmarker_full.task")
+UNUSABLE_POSE_BLOCK_REASONS = {
+    "video_too_short",
+    "stable_stance_not_found",
+    "unstable_calibration_knee",
+    "unstable_calibration_distance",
+    "degenerate_torso",
+    "degenerate_relevant_limb",
+}
 
 
 def _write_json(path: Path, value: dict) -> None:
@@ -42,20 +55,37 @@ def _require_classifier(model_path: Path, metadata: dict, **details) -> None:
     raise error
 
 
+def _offset_frame_indices(record: dict, frame_offset: int) -> dict:
+    return {
+        key: int(value) + frame_offset
+        if key.endswith("_frame") and isinstance(value, (int, np.integer))
+        else value
+        for key, value in record.items()
+    }
+
+
 def _predict_automatic_repetitions(
     poses: np.ndarray,
     fps: float,
     model_path: Path,
     output_dir: Path,
+    *,
+    frame_offset: int = 0,
+    first_number: int = 1,
+    detection: RepetitionDetectionResult | None = None,
 ) -> tuple[dict, list[dict]]:
-    detection = detect_repetitions(
-        poses,
-        fps,
-        RepetitionDetectorConfig(),
-        search_stable_stance=True,
-    )
+    if detection is None:
+        detection = detect_repetitions(
+            poses, fps, RepetitionDetectorConfig(), search_stable_stance=True
+        )
+    summary = detection.to_dict()
+    summary["baseline"] = _offset_frame_indices(summary["baseline"], frame_offset)
+    for key in ("repetitions", "rejected_candidates"):
+        summary[key] = [_offset_frame_indices(item, frame_offset) for item in summary[key]]
     predictions = []
-    for number, repetition in enumerate(detection.repetitions, start=1):
+    for number, (repetition, bounds) in enumerate(
+        zip(detection.repetitions, summary["repetitions"]), start=first_number
+    ):
         selected = poses[repetition.start_frame:repetition.end_frame + 1]
         pose_path = output_dir / f"repetition_{number:03d}_world_poses.npy"
         result_path = output_dir / f"repetition_{number:03d}_result.json"
@@ -64,12 +94,69 @@ def _predict_automatic_repetitions(
         _write_json(result_path, result)
         predictions.append({
             "number": number,
-            "bounds": repetition.__dict__,
+            "bounds": bounds,
             "poses": str(pose_path),
             "result_file": str(result_path),
             "result": result,
         })
-    return detection.to_dict(), predictions
+    return summary, predictions
+
+
+def _predict_automatic_pose_blocks(
+    blocks: list[tuple[int, np.ndarray]],
+    frame_count: int,
+    fps: float,
+    model_path: Path,
+    output_dir: Path,
+) -> tuple[dict, list[dict]]:
+    segmentation = {
+        "repetitions": [],
+        "rejected_candidates": [],
+        "baseline": None,
+        "pose_blocks": [],
+    }
+    predictions = []
+    processed = 0
+    config = RepetitionDetectorConfig()
+    for start, poses in blocks:
+        end = start + len(poses) - 1
+        block = {"start_frame": start, "end_frame": end}
+        segmentation["pose_blocks"].append(block)
+        try:
+            if len(poses) < 2:
+                raise ValueError("video_too_short: недостаточно кадров для поиска стойки")
+            detection = detect_repetitions(poses, fps, config, search_stable_stance=True)
+        except ValueError as error:
+            reason = str(error).split(":", 1)[0]
+            if reason not in UNUSABLE_POSE_BLOCK_REASONS:
+                raise
+            block.update(status="skipped", reason=reason, detail=str(error))
+            continue
+        summary, block_predictions = _predict_automatic_repetitions(
+            poses, fps, model_path, output_dir,
+            frame_offset=start, first_number=len(predictions) + 1, detection=detection,
+        )
+        rejected = summary["rejected_candidates"]
+        if end < frame_count - 1:
+            for candidate in rejected:
+                if candidate["reason"] == "incomplete_at_video_end":
+                    candidate["reason"] = "incomplete_at_pose_gap"
+        block.update(
+            status="processed",
+            baseline=summary["baseline"],
+            complete_repetitions=len(block_predictions),
+            rejected_candidates=len(rejected),
+        )
+        processed += 1
+        if processed == 1:
+            for key in ("baseline", "smoothing_frames", "transition_frames", "config"):
+                segmentation[key] = summary[key]
+        else:
+            segmentation["baseline"] = None
+        segmentation["repetitions"].extend(summary["repetitions"])
+        segmentation["rejected_candidates"].extend(rejected)
+        predictions.extend(block_predictions)
+    return segmentation, predictions
 
 
 def main() -> None:
@@ -148,18 +235,29 @@ def main() -> None:
 
     if args.automatic_repetitions:
         try:
-            repaired, quality = interpolate_short_gaps(
+            blocks, quality = prepare_automatic_pose_blocks(
                 extracted.poses,
                 max_gap_frames=args.max_gap_frames,
                 min_detection_coverage=args.min_detection_coverage,
             )
-            _require_classifier(args.model, metadata, whole_video_pose_quality=quality)
-            segmentation, repetitions = _predict_automatic_repetitions(
-                repaired,
+            metadata["whole_video_pose_quality"] = quality
+            coverage = quality["detection_coverage"]
+            if coverage < args.min_detection_coverage:
+                raise ValueError(
+                    f"insufficient_pose_coverage: {coverage:.3f} < {args.min_detection_coverage:.3f}"
+                )
+            _require_classifier(args.model, metadata)
+            segmentation, repetitions = _predict_automatic_pose_blocks(
+                blocks,
+                extracted.frame_count,
                 extracted.fps,
                 args.model,
                 output_dir,
             )
+            metadata["automatic_segmentation"] = segmentation
+            if all(block["status"] == "skipped" for block in segmentation["pose_blocks"]):
+                reasons = ", ".join(sorted({block["reason"] for block in segmentation["pose_blocks"]}))
+                raise ValueError(f"no_eligible_pose_blocks: нет пригодного участка ({reasons})")
         except (ValueError, FileNotFoundError) as error:
             if metadata["status"] != "classifier_missing":
                 metadata.update({
@@ -170,9 +268,7 @@ def main() -> None:
             raise
         metadata.update({
             "status": "completed" if repetitions else "no_complete_repetitions",
-            "whole_video_pose_quality": quality,
             "classifier": {"path": str(args.model), "sha256": file_sha256(args.model)},
-            "automatic_segmentation": segmentation,
             "repetitions": repetitions,
             "result": {
                 "complete_repetitions": len(repetitions),
