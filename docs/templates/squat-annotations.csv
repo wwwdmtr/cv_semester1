@@ -1,0 +1,6 @@
+video_id,movement_id,rater_id,onset_frame,bottom_frame,return_frame,complete,knees_visible,depth_visible,knees_inward,shallow,final_target,comment
+P01_S01_C01_dev,P01_S01_R01,A,,,,,,,,,,
+P01_S01_C01_dev,P01_S01_R02,A,,,,,,,,,,
+P01_S01_C01_dev,P01_S01_R03,A,,,,,,,,,,
+P01_S01_C01_dev,P01_S01_R04,A,,,,,,,,,,
+P01_S01_C01_dev,P01_S01_R05,A,,,,,,,,,,
