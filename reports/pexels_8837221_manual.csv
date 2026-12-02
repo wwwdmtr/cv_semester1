@@ -1,0 +1,6 @@
+video_id,movement_id,rater_id,onset_frame,bottom_frame,return_frame,complete,final_target,comment
+Pexels8837221,R01,A,12,52,96,yes,not_evaluable,Visual grid at four-frame spacing
+Pexels8837221,R02,A,128,168,224,yes,not_evaluable,Visual grid at four-frame spacing
+Pexels8837221,R03,A,256,296,352,yes,not_evaluable,Visual grid at four-frame spacing
+Pexels8837221,R04,A,392,436,484,yes,not_evaluable,Visual grid at four-frame spacing
+Pexels8837221,R05,A,524,572,628,yes,not_evaluable,Visual grid at four-frame spacing
