@@ -17,14 +17,18 @@ MESSAGES = {
 }
 
 
-def predict(model_path, poses):
+def load_model(model_path):
     bundle = joblib.load(model_path)
     if (bundle.get("format_version") != 1 or bundle.get("feature_version") != FEATURE_VERSION
             or bundle.get("feature_names") != FEATURE_NAMES):
         raise ValueError("Модель не соответствует версии геометрии MediaPipe REHAB26")
-    pipeline = bundle["pipeline"]
-    if list(pipeline.classes_) != bundle["classes"]:
+    if list(bundle["pipeline"].classes_) != bundle["classes"]:
         raise ValueError("Классы классификатора не соответствуют метаданным")
+    return bundle
+
+
+def predict_with_model(bundle, poses):
+    pipeline = bundle["pipeline"]
     x = extract_features(poses)[None]
     label = int(pipeline.predict(x)[0])
     if hasattr(pipeline, "predict_proba"):
@@ -41,6 +45,10 @@ def predict(model_path, poses):
         "model_scope": bundle["scope"], "feature_version": FEATURE_VERSION,
         "input": "one complete MediaPipe 3D repetition; RGB and EC3D arrays are not interchangeable inputs",
     }
+
+
+def predict(model_path, poses):
+    return predict_with_model(load_model(model_path), poses)
 
 
 def main():

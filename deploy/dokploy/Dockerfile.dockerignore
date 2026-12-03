@@ -1,0 +1,13 @@
+**
+!Dockerfile
+!deploy/dokploy/Dockerfile
+!deploy/dokploy/requirements.txt
+!scripts/serve_rehab26_live.py
+!scripts/rehab26_live.py
+!scripts/rehab26_repetition_detector.py
+!scripts/rehab26_features.py
+!scripts/predict_rehab26.py
+!web/live/index.html
+!web/live/app.js
+!web/live/styles.css
+!models/rehab26_baseline/squat_geometry.joblib

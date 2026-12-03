@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#f1f3eb">
+  <title>Проверка приседаний</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead shell">
+    <span class="brand"><span class="brand-mark" aria-hidden="true"></span>Техника движения</span>
+    <span class="masthead-note">Демо с камерой</span>
+  </header>
+
+  <main class="shell">
+    <div class="intro">
+      <h1>Проверка<br class="mobile-break"> приседаний</h1>
+      <p>Поставьте телефон устойчиво. Подсказка появится после&nbsp;каждого полного повтора.</p>
+    </div>
+
+    <div class="workspace">
+      <section class="capture" aria-label="Камера">
+        <div class="viewfinder" id="viewfinder">
+          <video id="video" aria-label="Изображение с камеры" autoplay muted playsinline></video>
+          <canvas id="skeleton" aria-hidden="true"></canvas>
+          <div class="viewfinder-guides" aria-hidden="true"></div>
+          <div class="camera-placeholder" id="camera-placeholder">
+            <span class="camera-symbol" aria-hidden="true"></span>
+            <p id="camera-title">Камера выключена</p>
+            <span id="camera-detail">Расположитесь так, чтобы в кадре были видны всё тело и стопы.</span>
+          </div>
+          <div class="camera-status" id="camera-status" data-status="calibrating" hidden>
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-label">Настраиваем стойку</span>
+          </div>
+        </div>
+
+        <div class="capture-controls">
+          <button type="button" class="camera-button" id="camera-button">
+            <span class="button-icon" aria-hidden="true"></span>
+            <span id="button-label">Включить камеру</span>
+          </button>
+          <p class="capture-help" id="capture-help" role="status">Видео остаётся на устройстве.</p>
+        </div>
+      </section>
+
+      <aside class="results" aria-label="Результаты">
+        <section class="feedback">
+          <div class="feedback-header">
+            <h2>Последняя подсказка</h2>
+            <div class="counter"><span>Оценено</span><strong id="counter">0</strong></div>
+          </div>
+          <div class="feedback-content" id="feedback" data-outcome="empty" aria-live="polite" aria-atomic="true">
+            <span class="feedback-icon" aria-hidden="true"></span>
+            <div>
+              <p class="feedback-label" id="feedback-label" hidden></p>
+              <p class="feedback-title" id="feedback-title">Ещё нет результатов</p>
+              <p class="feedback-detail" id="feedback-detail">Сделайте полный присед и вернитесь в стойку.</p>
+            </div>
+          </div>
+          <p class="scope">Проверяем глубину приседа и сведение коленей.</p>
+        </section>
+
+        <section class="history">
+          <h2>История</h2>
+          <p class="history-empty" id="history-empty">Здесь появятся повторы этой сессии.</p>
+          <ol class="history-list" id="history" aria-label="Попытки, последние сначала" hidden></ol>
+        </section>
+      </aside>
+    </div>
+  </main>
+</body>
+</html>
